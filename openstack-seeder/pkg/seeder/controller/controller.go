@@ -23,6 +23,7 @@ import (
 
 	"gopkg.in/yaml.v2"
 
+	sentry "github.com/getsentry/sentry-go"
 	"github.com/golang/glog"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -43,7 +44,6 @@ import (
 	"os"
 	"os/exec"
 
-	"github.com/getsentry/raven-go"
 	seederv1 "github.com/sapcc/kubernetes-operators/openstack-seeder/pkg/apis/seeder/v1"
 	clientset "github.com/sapcc/kubernetes-operators/openstack-seeder/pkg/client/clientset/versioned"
 	seederscheme "github.com/sapcc/kubernetes-operators/openstack-seeder/pkg/client/clientset/versioned/scheme"
@@ -293,7 +293,7 @@ func (c *Controller) seedHandler(key string) error {
 
 	if err != nil {
 		msg := fmt.Errorf("failed to process openstackseed '%s/%s': %s", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err.Error())
-		raven.CaptureError(msg, nil)
+		sentry.CaptureException(msg)
 		glog.Errorf("ERROR: %s", msg.Error())
 		return err
 	}
@@ -353,7 +353,7 @@ func (c *Controller) seedHandler(key string) error {
 	if err := cmd.Wait(); err != nil {
 		// TODO: add errors that occured during seeding to CRD status
 		msg := fmt.Errorf("failed to seed '%s/%s' - version %s: %s", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, seed.ObjectMeta.ResourceVersion, err.Error())
-		raven.CaptureError(msg, nil)
+		sentry.CaptureException(msg)
 		glog.Errorf("ERROR: %s", msg.Error())
 		return err
 	}
@@ -433,7 +433,7 @@ func (c *Controller) resolveSeedDependencies(result *seederv1.OpenstackSeed, see
 			spec, err = c.openstackseedsLister.OpenstackSeeds(namespace).Get(name)
 			if err != nil {
 				msg := fmt.Errorf("dependency '%s/%s' of '%s/%s' not found", namespace, name, seed.ObjectMeta.Namespace, seed.ObjectMeta.Name)
-				raven.CaptureError(msg, nil)
+				sentry.CaptureException(msg)
 				glog.Errorf("ERROR: %s", msg.Error())
 				return err
 			}

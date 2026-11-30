@@ -21,10 +21,9 @@ import (
 	// Uncomment the following line to load the gcp plugin (only required to authenticate against GKE clusters).
 	// _ "k8s.io/client-go/plugin/pkg/client/auth/gcp"
 
-	"net/http"
 	"time"
 
-	"github.com/getsentry/raven-go"
+	sentry "github.com/getsentry/sentry-go"
 	"github.com/golang/glog"
 	clientset "github.com/sapcc/kubernetes-operators/openstack-seeder/pkg/client/clientset/versioned"
 	informers "github.com/sapcc/kubernetes-operators/openstack-seeder/pkg/client/informers/externalversions"
@@ -42,13 +41,9 @@ var options seedercontroller.Options
 func main() {
 	pflag.Parse()
 
-	// hack around dodgy TLS rootCA handler in raven.newTransport()
-	// https://github.com/getsentry/raven-go/issues/117
-	t := &raven.HTTPTransport{}
-	t.Client = &http.Client{
-		Transport: &http.Transport{},
+	if err := sentry.Init(sentry.ClientOptions{}); err != nil {
+		glog.Warningf("sentry.Init failed: %v", err)
 	}
-	raven.DefaultClient.Transport = t
 
 	// set up signals so we handle the first shutdown signal gracefully
 	stopCh := signals.SetupSignalHandler()
