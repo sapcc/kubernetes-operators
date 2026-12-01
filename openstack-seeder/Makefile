@@ -30,7 +30,7 @@ OPENAPI_GEN := $(shell command -v openapi-gen 2> /dev/null)
 
 all: bin/$(GOOS)/$(BINARY)
 
-bin/%/$(BINARY): $(GOFILES) Makefile code-gen
+bin/%/$(BINARY): $(GOFILES) Makefile
 	GOOS=$* GOARCH=amd64 go build $(GOFLAGS) -v -o bin/$*/$(BINARY) ./cmd
 
 build:
