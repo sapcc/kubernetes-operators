@@ -45,6 +45,8 @@ import (
 
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	corev1informers "k8s.io/client-go/informers/core/v1"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 
 	seederv1 "github.com/sapcc/kubernetes-operators/openstack-seeder/pkg/apis/seeder/v1"
 	clientset "github.com/sapcc/kubernetes-operators/openstack-seeder/pkg/client/clientset/versioned"
@@ -61,6 +63,9 @@ const (
 	// MessageResourceSynced is the message used for an Event fired when a OpenstackSeed
 	// is synced successfully
 	MessageResourceSynced = "OpenstackSeed seeded successfully"
+
+	// seedsBySecretIndex is the name of the indexer that maps secret keys to seeds referencing them.
+	seedsBySecretIndex = "seedsBySecret"
 )
 
 var (
@@ -91,6 +96,10 @@ type Controller struct {
 
 	openstackseedsLister listers.OpenstackSeedLister
 	openstackseedsSynced cache.InformerSynced
+	openstackSeedIndexer cache.Indexer
+
+	secretsLister corev1listers.SecretLister
+	secretsSynced cache.InformerSynced
 
 	// workqueue is a rate limited work queue. This is used to queue work to be
 	// processed instead of performing it as soon as a change happens. This
@@ -109,7 +118,8 @@ func NewController(
 	kubeclientset kubernetes.Interface,
 	apiextensionsclientset apiextensionsclient.Interface,
 	seederclientset clientset.Interface,
-	openstackseedInformer informers.OpenstackSeedInformer) *Controller {
+	openstackseedInformer informers.OpenstackSeedInformer,
+	secretInformer corev1informers.SecretInformer) *Controller {
 	glog.Infof("Creating new OpenstackSeederController in version %v", VERSION)
 
 	// initialize custom resource using a CustomResourceDefinition if it does not exist
@@ -128,6 +138,33 @@ func NewController(
 	eventBroadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: kubeclientset.CoreV1().Events("")})
 	recorder := eventBroadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: controllerAgentName})
 
+	// Register an indexer on the seed informer keyed by referenced secret (namespace/name).
+	// This allows O(1) reverse lookup: given a Secret, find all seeds that reference it.
+	if err := openstackseedInformer.Informer().AddIndexers(cache.Indexers{
+		seedsBySecretIndex: func(obj interface{}) ([]string, error) {
+			seed, ok := obj.(*seederv1.OpenstackSeed)
+			if !ok {
+				return nil, nil
+			}
+			ns := seed.ObjectMeta.Namespace
+			var keys []string
+			for _, domain := range seed.Spec.Domains {
+				for _, user := range domain.Users {
+					if user.PasswordFrom != nil {
+						secretNS := user.PasswordFrom.Namespace
+						if secretNS == "" {
+							secretNS = ns
+						}
+						keys = append(keys, secretNS+"/"+user.PasswordFrom.Name)
+					}
+				}
+			}
+			return keys, nil
+		},
+	}); err != nil {
+		glog.Fatalf("Failed to add seed indexer: %v", err)
+	}
+
 	controller := &Controller{
 		Options:                options,
 		kubeclientset:          kubeclientset,
@@ -135,6 +172,9 @@ func NewController(
 		apiextensionsclientset: apiextensionsclientset,
 		openstackseedsLister:   openstackseedInformer.Lister(),
 		openstackseedsSynced:   openstackseedInformer.Informer().HasSynced,
+		openstackSeedIndexer:   openstackseedInformer.Informer().GetIndexer(),
+		secretsLister:          secretInformer.Lister(),
+		secretsSynced:          secretInformer.Informer().HasSynced,
 		workqueue:              workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "OpenstackSeeds"),
 		recorder:               recorder,
 	}
@@ -146,6 +186,13 @@ func NewController(
 		UpdateFunc: func(old, new interface{}) {
 			controller.enqueueOpenstackSeed(new)
 		},
+	})
+	// Watch Secrets so that a password change re-triggers the seeds that reference it.
+	secretInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		UpdateFunc: func(old, new interface{}) {
+			controller.handleSecretChange(new)
+		},
+		DeleteFunc: controller.handleSecretChange,
 	})
 	return controller
 }
@@ -163,7 +210,7 @@ func (c *Controller) Run(threadiness int, stopCh <-chan struct{}) error {
 
 	// Wait for the caches to be synced before starting workers
 	glog.Info("Waiting for informer caches to sync")
-	if ok := cache.WaitForCacheSync(stopCh, c.openstackseedsSynced); !ok {
+	if ok := cache.WaitForCacheSync(stopCh, c.openstackseedsSynced, c.secretsSynced); !ok {
 		return fmt.Errorf("failed to wait for caches to sync")
 	}
 
@@ -442,6 +489,35 @@ func (c *Controller) updateOpenstackSeedStatus(seed *seederv1.OpenstackSeed, las
 	// UpdateStatus only updates the Status block; it won't allow changes to Spec.
 	_, err := c.seederclientset.OpenstackV1().OpenstackSeeds(seed.Namespace).UpdateStatus(context.TODO(), seedCopy, v1.UpdateOptions{})
 	return err
+}
+
+// handleSecretChange is called when a Secret is updated or deleted. It looks up
+// all seeds that reference the secret via passwordFrom using the indexer, and
+// re-enqueues them so their passwords are re-resolved.
+func (c *Controller) handleSecretChange(obj interface{}) {
+	var secret *corev1.Secret
+	switch v := obj.(type) {
+	case *corev1.Secret:
+		secret = v
+	case cache.DeletedFinalStateUnknown:
+		var ok bool
+		secret, ok = v.Obj.(*corev1.Secret)
+		if !ok {
+			return
+		}
+	default:
+		return
+	}
+	key := secret.Namespace + "/" + secret.Name
+	seeds, err := c.openstackSeedIndexer.ByIndex(seedsBySecretIndex, key)
+	if err != nil {
+		runtime.HandleError(fmt.Errorf("error listing seeds for secret %s: %v", key, err))
+		return
+	}
+	for _, obj := range seeds {
+		glog.V(2).Infof("Secret %s changed, re-enqueuing seed %s", key, obj.(*seederv1.OpenstackSeed).Name)
+		c.enqueueOpenstackSeed(obj)
+	}
 }
 
 // enqueueOpenstackSeed takes a OpenstackSeed resource and converts it into a namespace/name
