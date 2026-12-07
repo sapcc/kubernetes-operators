@@ -479,9 +479,9 @@ def _handle_user_delete(user_list, domain, keystone):
 
 
 def _handle_user_create_update(user_list, domain, user, keystone):
-    """Ensure that the user exists and is up-to-date
+    """Ensure that the user exists and is up-to-date.
 
-    Does not update the password.
+    Password is updated whenever one is present in the seed spec.
     """
     if not user_list:
         logging.info(
@@ -489,15 +489,19 @@ def _handle_user_create_update(user_list, domain, user, keystone):
         resource = keystone.users.create(domain=domain, **user)
     else:
         resource = user_list[0]
-        for attr in list(user.keys()):
-            if attr == 'password':
-                continue
-            if user[attr] != resource._info.get(attr, ''):
-                logging.info(
-                    "%s differs. update user '%s/%s' (%s)" % (
-                        attr, domain.name, user['name'], attr))
-                keystone.users.update(resource.id, **user)
-                break
+        non_pw_attrs = {k: v for k, v in user.items() if k != 'password'}
+        needs_update = any(
+            user[attr] != resource._info.get(attr, '')
+            for attr in non_pw_attrs
+        )
+        if needs_update:
+            logging.info(
+                "update user '%s/%s'" % (domain.name, user['name']))
+            keystone.users.update(resource.id, **non_pw_attrs)
+        if 'password' in user:
+            logging.info(
+                "update password for user '%s/%s'" % (domain.name, user['name']))
+            keystone.users.update(resource.id, password=user['password'])
 
     # cache the user id
     if domain.name not in user_cache:
