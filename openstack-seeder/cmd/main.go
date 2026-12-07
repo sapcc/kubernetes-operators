@@ -93,5 +93,6 @@ func init() {
 	pflag.StringArrayVar(&options.IgnoreNamespaces, "ignorenamespace", nil, "Ignore seeds from a certain k8s Namespace (can be given multiple times to ignore multiple namespaces).")
 	pflag.StringArrayVar(&options.OnlyNamespaces, "onlynamespace", nil, "Only apply seeds from a certain k8s Namespace (can be given multiple times to watch multiple namespaces).")
 	pflag.IntVar(&options.Threadiness, "threadiness", 1, "Operator threadiness.")
+	pflag.StringVar(&options.SeederAddress, "seeder-address", "http://127.0.0.1:8080", "Address of the Python seeder sidecar (e.g. http://127.0.0.1:8080).")
 	pflag.CommandLine.AddGoFlagSet(flag.CommandLine)
 }

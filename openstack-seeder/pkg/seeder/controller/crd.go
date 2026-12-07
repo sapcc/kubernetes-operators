@@ -52,6 +52,9 @@ func CreateCustomResourceDefinition(clientset apiextensionsclient.Interface) (*a
 		Storage: true,
 		Served:  true,
 		Schema:  AllowAllSchema(),
+		Subresources: &apiextensionsv1.CustomResourceSubresources{
+			Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
+		},
 	}
 
 	crd := &apiextensionsv1.CustomResourceDefinition{

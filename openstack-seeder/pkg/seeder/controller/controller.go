@@ -16,9 +16,15 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v2"
@@ -39,10 +45,6 @@ import (
 
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-
-	"flag"
-	"os"
-	"os/exec"
 
 	seederv1 "github.com/sapcc/kubernetes-operators/openstack-seeder/pkg/apis/seeder/v1"
 	clientset "github.com/sapcc/kubernetes-operators/openstack-seeder/pkg/client/clientset/versioned"
@@ -74,6 +76,7 @@ type Options struct {
 	IgnoreNamespaces []string
 	OnlyNamespaces   []string
 	Threadiness      int
+	SeederAddress    string
 }
 
 // Controller is the controller implementation for OpenstackSeed resources
@@ -244,7 +247,6 @@ func (c *Controller) processNextWorkItem() bool {
 // converge the two. It then updates the Status block of the OpenstackSeed resource
 // with the current status of the resource.
 func (c *Controller) seedHandler(key string) error {
-	const seeder_name string = "openstack-seed-loader"
 
 	glog.V(2).Infof("Processing %s ..", key)
 
@@ -268,11 +270,6 @@ func (c *Controller) seedHandler(key string) error {
 		return err
 	}
 
-	if seed.Status.Processed != "" {
-		glog.V(2).Infof("Seed %s/%s has been seeded on %v. Skipping..", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, seed.Status.Processed)
-		return nil
-	}
-
 	// to allow to ignore seeds from a particular namespace
 	if slices.Contains(c.Options.IgnoreNamespaces, seed.ObjectMeta.Namespace) {
 		glog.Infof("Ignoring seeds from %s Namespace.", seed.ObjectMeta.Namespace)
@@ -287,10 +284,21 @@ func (c *Controller) seedHandler(key string) error {
 		}
 	}
 
+	// Cheap pre-check: hash this seed's own raw spec + each direct dependency's
+	// ResourceVersion (from the lister cache, no API calls). If nothing changed,
+	// skip the expensive dependency merge and YAML serialization entirely.
+	inputHash, err := c.computeInputHash(seed)
+	if err != nil {
+		return fmt.Errorf("failed to compute input hash for '%s/%s': %w", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err)
+	}
+	if seed.Status.SpecHash == inputHash {
+		glog.V(2).Infof("Seed %s/%s inputs unchanged (hash %s), skipping", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, inputHash)
+		return nil
+	}
+
 	result := &seederv1.OpenstackSeed{ObjectMeta: seed.ObjectMeta, Status: seed.Status}
 
 	err = c.resolveSeedDependencies(result, seed)
-
 	if err != nil {
 		msg := fmt.Errorf("failed to process openstackseed '%s/%s': %s", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err.Error())
 		sentry.CaptureException(msg)
@@ -306,83 +314,101 @@ func (c *Controller) seedHandler(key string) error {
 
 	glog.Infof("Seeding %s/%s ..", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name)
 
-	// spawn a python keystone-seeder as long as there is no functional golang keystone client
-	_, err = exec.LookPath(seeder_name)
-	if err != nil {
-		glog.Errorf("ERROR: python %s not found.", seeder_name)
-		return err
+	addr := c.Options.SeederAddress
+	if addr == "" {
+		addr = "http://127.0.0.1:8080"
 	}
 
-	level := "ERROR"
-	switch flag.Lookup("v").Value.String() {
-	case "0":
-		level = "WARNING"
-	case "1":
-		level = "INFO"
-	default:
-		level = "DEBUG"
-	}
-
-	cmd := exec.Command(seeder_name, "--interface", c.Options.InterfaceType, "-l", level)
-	if c.Options.DryRun {
-		cmd = exec.Command(seeder_name, "--interface", c.Options.InterfaceType, "-l", level, "--dry-run")
-	}
-
-	// inherit the os-environment
-	env := os.Environ()
-	cmd.Env = env
-
-	glog.V(2).Infof("Spawning %s, args: %s, env: %s", cmd.Path, cmd.Args, cmd.Env)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		glog.Error(err)
-	}
-
-	defer stdin.Close()
-
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err = cmd.Start(); err != nil {
-		glog.Errorf("ERROR: could not spawn %s: %v", seeder_name, err)
-	}
-
-	stdin.Write(yamlSeed)
-	stdin.Close()
-	if err := cmd.Wait(); err != nil {
-		// TODO: add errors that occured during seeding to CRD status
-		msg := fmt.Errorf("failed to seed '%s/%s' - version %s: %s", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, seed.ObjectMeta.ResourceVersion, err.Error())
+	if err = c.callSidecar(addr, yamlSeed); err != nil {
+		msg := fmt.Errorf("failed to seed '%s/%s' - version %s: %w", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, seed.ObjectMeta.ResourceVersion, err)
 		sentry.CaptureException(msg)
 		glog.Errorf("ERROR: %s", msg.Error())
-		return err
+		return msg
 	}
 
 	glog.Infof("Seeding of %s/%s - version %s done.", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, seed.ObjectMeta.ResourceVersion)
 
-	// Finally, we update the status of the OpenstackSeed resource to reflect the current state of the seed instance
-	// TODO: uncomment once bug has been fixed (seems this needs to wait until at least 1.11)
-	// https://github.com/kubernetes/enhancements/issues/571
-	// https://github.com/coreos/prometheus-operator/issues/1293
-	//err = c.updateOpenstackSeedStatus(result, time.Now())
-	//if err != nil {
-	//	return err
-	//}
+	// Update the status of the OpenstackSeed resource to reflect the current state of the seed instance.
+	// A failure here is non-fatal: the seed was applied successfully. The next reconcile will re-seed
+	// (hash won't match) and retry the status write.
+	if err = c.updateOpenstackSeedStatus(seed, time.Now(), inputHash); err != nil {
+		glog.Warningf("WARNING: could not update status for %s/%s: %v", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err)
+	}
 
 	c.recorder.Event(seed, corev1.EventTypeNormal, SuccessSynced, MessageResourceSynced)
 	return nil
 }
 
-func (c *Controller) updateOpenstackSeedStatus(seed *seederv1.OpenstackSeed, lastSeeded time.Time) error {
+// computeInputHash returns a hash of this seed's own raw spec plus the
+// ResourceVersion of each direct dependency (read from the lister cache,
+// no API calls). It changes if and only if the seed itself or one of its
+// direct dependencies was updated, allowing seedHandler to skip the
+// expensive resolveSeedDependencies + yaml.Marshal when nothing changed.
+//
+// Transitive propagation happens naturally: if dep C changes, its controller
+// re-seeds C and bumps C's ResourceVersion, which then changes the hash of
+// any seed B that lists C as a dependency, triggering B's reconcile, which
+// bumps B's ResourceVersion, and so on up the chain.
+func (c *Controller) computeInputHash(seed *seederv1.OpenstackSeed) (string, error) {
+	h := sha256.New()
+
+	raw, err := yaml.Marshal(seed.Spec)
+	if err != nil {
+		return "", err
+	}
+	h.Write(raw)
+
+	for _, depKey := range seed.Spec.Dependencies {
+		namespace, name, err := cache.SplitMetaNamespaceKey(depKey)
+		if err != nil {
+			return "", err
+		}
+		if namespace == "" {
+			namespace = seed.ObjectMeta.Namespace
+		}
+		dep, err := c.openstackseedsLister.OpenstackSeeds(namespace).Get(name)
+		if err != nil {
+			return "", fmt.Errorf("dependency '%s/%s' not found: %w", namespace, name, err)
+		}
+		h.Write([]byte(dep.ResourceVersion))
+	}
+
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (c *Controller) callSidecar(addr string, yamlData []byte) error {
+	const maxAttempts = 10
+	const retryDelay = 3 * time.Second
+
+	var lastErr error
+	for i := 0; i < maxAttempts; i++ {
+		resp, err := http.Post(addr+"/seed", "application/x-yaml", bytes.NewReader(yamlData))
+		if err != nil {
+			if i == 0 {
+				glog.Infof("sidecar not ready yet, will retry: %v", err)
+			}
+			lastErr = err
+			time.Sleep(retryDelay)
+			continue
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("sidecar returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		return nil
+	}
+	return fmt.Errorf("sidecar not reachable after %d attempts: %w", maxAttempts, lastErr)
+}
+
+func (c *Controller) updateOpenstackSeedStatus(seed *seederv1.OpenstackSeed, lastSeeded time.Time, specHash string) error {
 	// NEVER modify objects from the store. It's a read-only, local cache.
 	// You can use DeepCopy() to make a deep copy of original object and modify this copy
 	// Or create a copy manually for better performance
 	seedCopy := seed.DeepCopy()
 	seedCopy.Status.Processed = lastSeeded.Format(time.RFC3339)
-	// If the CustomResourceSubresources feature gate is not enabled,
-	// we must use Update instead of UpdateStatus to update the Status block of the OpenstackSeed resource.
-	// UpdateStatus will not allow changes to the Spec of the resource,
-	// which is ideal for ensuring nothing other than resource status has been updated.
+	seedCopy.Status.SpecHash = specHash
+	// UpdateStatus only updates the Status block; it won't allow changes to Spec.
 	_, err := c.seederclientset.OpenstackV1().OpenstackSeeds(seed.Namespace).UpdateStatus(context.TODO(), seedCopy, v1.UpdateOptions{})
 	return err
 }

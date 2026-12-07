@@ -29,7 +29,7 @@ setup(
     description='Openstack Seeder',
     entry_points = {
         "console_scripts": [
-            'openstack-seed-loader = openstack_seeder:main',
+            'openstack-seed-loader = openstack_seeder:serve',
         ]
         },
 )
