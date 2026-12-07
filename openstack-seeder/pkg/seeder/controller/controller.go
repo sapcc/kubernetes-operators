@@ -428,7 +428,7 @@ func (c *Controller) computeInputHash(seed *seederv1.OpenstackSeed) (string, err
 
 	for _, domain := range seed.Spec.Domains {
 		for _, user := range domain.Users {
-			if user.PasswordFrom == nil {
+			if user.PasswordFrom == nil || (user.Deleted != nil && *user.Deleted) {
 				continue
 			}
 			ns := user.PasswordFrom.Namespace
@@ -476,7 +476,7 @@ func (c *Controller) resolveUserPasswords(result *seederv1.OpenstackSeed, seed *
 	for di := range result.Spec.Domains {
 		for ui := range result.Spec.Domains[di].Users {
 			user := &result.Spec.Domains[di].Users[ui]
-			if user.PasswordFrom == nil {
+			if user.PasswordFrom == nil || (user.Deleted != nil && *user.Deleted) {
 				continue
 			}
 			ns := user.PasswordFrom.Namespace
