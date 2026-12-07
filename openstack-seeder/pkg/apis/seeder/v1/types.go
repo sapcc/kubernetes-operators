@@ -251,12 +251,20 @@ type RoleAssignmentSpec struct {
 	Inherited *bool  `json:"inherited,omitempty" yaml:"inherited,omitempty"`   // boolean flag to indicate if the role-assignment should be inherited
 }
 
+// SecretKeySelector selects a key from a Kubernetes Secret.
+type SecretKeySelector struct {
+	Name      string `json:"name" yaml:"name"`                               // Secret name
+	Namespace string `json:"namespace,omitempty" yaml:"namespace,omitempty"` // defaults to the seed's namespace
+	Key       string `json:"key" yaml:"key"`                                 // key within the Secret data
+}
+
 // A keystone user (see https://developer.openstack.org/api-ref/identity/v3/#users)
 // +k8s:openapi-gen=true
 type UserSpec struct {
 	Name             string               `json:"name" yaml:"name"`                                             // username
 	Description      string               `json:"description,omitempty" yaml:"description,omitempty"`           // description of the user
-	Password         string               `json:"password,omitempty" yaml:"password,omitempty"`                 // password of the user (only evaluated on user creation)
+	Password         string               `json:"password,omitempty" yaml:"password,omitempty"`                 // password (fallback; only evaluated on user creation)
+	PasswordFrom     *SecretKeySelector   `json:"passwordFrom,omitempty" yaml:"passwordFrom,omitempty"`         // resolve password from a k8s Secret (takes precedence over Password)
 	Enabled          *bool                `json:"enabled,omitempty" yaml:"enabled,omitempty"`                   // boolean flag to indicate if the user is enabled
 	RoleAssignments  []RoleAssignmentSpec `json:"role_assignments,omitempty" yaml:"role_assignments,omitempty"` // list of the users role-assignments
 	DefaultProjectID string               `json:"default_project,omitempty" yaml:"default_project,omitempty"`   // default project scope for the user

@@ -306,6 +306,10 @@ func (c *Controller) seedHandler(key string) error {
 		return err
 	}
 
+	if err = c.resolveUserPasswords(result, seed); err != nil {
+		return fmt.Errorf("failed to resolve passwords for '%s/%s': %w", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err)
+	}
+
 	yamlSeed, err := yaml.Marshal(result.Spec)
 	if err != nil {
 		glog.Errorf("ERROR: parsing  yaml file: %s .", err.Error())
@@ -399,6 +403,33 @@ func (c *Controller) callSidecar(addr string, yamlData []byte) error {
 		return nil
 	}
 	return fmt.Errorf("sidecar not reachable after %d attempts: %w", maxAttempts, lastErr)
+}
+
+func (c *Controller) resolveUserPasswords(result *seederv1.OpenstackSeed, seed *seederv1.OpenstackSeed) error {
+	defaultNamespace := seed.ObjectMeta.Namespace
+	for di := range result.Spec.Domains {
+		for ui := range result.Spec.Domains[di].Users {
+			user := &result.Spec.Domains[di].Users[ui]
+			if user.PasswordFrom == nil {
+				continue
+			}
+			ns := user.PasswordFrom.Namespace
+			if ns == "" {
+				ns = defaultNamespace
+			}
+			secret, err := c.kubeclientset.CoreV1().Secrets(ns).Get(context.TODO(), user.PasswordFrom.Name, v1.GetOptions{})
+			if err != nil {
+				return fmt.Errorf("secret '%s/%s' for user '%s': %w", ns, user.PasswordFrom.Name, user.Name, err)
+			}
+			val, ok := secret.Data[user.PasswordFrom.Key]
+			if !ok {
+				return fmt.Errorf("secret '%s/%s' has no key '%s' (user '%s')", ns, user.PasswordFrom.Name, user.PasswordFrom.Key, user.Name)
+			}
+			user.Password = string(val)
+			user.PasswordFrom = nil
+		}
+	}
+	return nil
 }
 
 func (c *Controller) updateOpenstackSeedStatus(seed *seederv1.OpenstackSeed, lastSeeded time.Time, specHash string) error {
