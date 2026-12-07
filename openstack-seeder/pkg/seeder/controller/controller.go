@@ -390,11 +390,13 @@ func (c *Controller) seedHandler(key string) error {
 	return nil
 }
 
-// computeInputHash returns a hash of this seed's own raw spec plus the
+// computeInputHash returns a hash of this seed's own raw spec, the
 // ResourceVersion of each direct dependency (read from the lister cache,
-// no API calls). It changes if and only if the seed itself or one of its
-// direct dependencies was updated, allowing seedHandler to skip the
-// expensive resolveSeedDependencies + yaml.Marshal when nothing changed.
+// no API calls), and the ResourceVersion of each Secret referenced via
+// passwordFrom. It changes if and only if the seed itself, one of its
+// direct dependencies, or a referenced Secret was updated, allowing
+// seedHandler to skip the expensive resolveSeedDependencies + yaml.Marshal
+// when nothing changed.
 //
 // Transitive propagation happens naturally: if dep C changes, its controller
 // re-seeds C and bumps C's ResourceVersion, which then changes the hash of
@@ -422,6 +424,23 @@ func (c *Controller) computeInputHash(seed *seederv1.OpenstackSeed) (string, err
 			return "", fmt.Errorf("dependency '%s/%s' not found: %w", namespace, name, err)
 		}
 		h.Write([]byte(dep.ResourceVersion))
+	}
+
+	for _, domain := range seed.Spec.Domains {
+		for _, user := range domain.Users {
+			if user.PasswordFrom == nil {
+				continue
+			}
+			ns := user.PasswordFrom.Namespace
+			if ns == "" {
+				ns = seed.ObjectMeta.Namespace
+			}
+			secret, err := c.secretsLister.Secrets(ns).Get(user.PasswordFrom.Name)
+			if err != nil {
+				return "", fmt.Errorf("secret '%s/%s' for user '%s' not found: %w", ns, user.PasswordFrom.Name, user.Name, err)
+			}
+			h.Write([]byte(secret.ResourceVersion))
+		}
 	}
 
 	return hex.EncodeToString(h.Sum(nil)), nil
