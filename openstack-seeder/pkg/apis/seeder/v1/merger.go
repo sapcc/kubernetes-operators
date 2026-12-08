@@ -34,6 +34,7 @@ func (e *OpenstackSeedSpec) MergeRole(role RoleSpec) {
 			glog.V(2).Info("merge role ", role.Name)
 			utils.MergeStructFields(&v, role)
 			e.Roles[i] = v
+			return
 		}
 	}
 	glog.V(2).Info("append role ", role)
@@ -952,12 +953,6 @@ func (e *OpenstackSeedSpec) MergeSpec(spec OpenstackSeedSpec) error {
 	for _, domain := range spec.Domains {
 		if domain.Name == "" {
 			return fmt.Errorf("domain %s: a domain name is required", domain.Description)
-		}
-		for _, role := range spec.Roles {
-			if role.Name == "" {
-				return fmt.Errorf("domain %s: a domain role name is required", domain.Name)
-			}
-			e.MergeRole(role)
 		}
 		for _, r := range domain.RoleAssignments {
 			if r.User != "" && r.Group != "" {
