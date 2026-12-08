@@ -346,24 +346,22 @@ func (c *Controller) seedHandler(key string) error {
 		return nil
 	}
 
-	result := &seederv1.OpenstackSeed{ObjectMeta: seed.ObjectMeta, Status: seed.Status}
-
-	err = c.resolveSeedDependencies(result, seed)
-	if err != nil {
-		msg := fmt.Errorf("failed to process openstackseed '%s/%s': %s", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err.Error())
-		sentry.CaptureException(msg)
-		glog.Errorf("ERROR: %s", msg.Error())
-		c.updateFailedStatus(seed, inputHash, msg)
-		return msg
+	// Block if any direct dependency is not Ready — they must be seeded first.
+	if err = c.checkDependenciesReady(seed); err != nil {
+		c.updateFailedStatus(seed, inputHash, err)
+		return err
 	}
 
-	if err = c.resolveUserPasswords(result, seed); err != nil {
+	// Work on a deep copy so we never mutate the cache object.
+	seedCopy := seed.DeepCopy()
+
+	if err = c.resolveUserPasswords(seedCopy); err != nil {
 		pwErr := fmt.Errorf("failed to resolve passwords for '%s/%s': %w", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err)
 		c.updateFailedStatus(seed, inputHash, pwErr)
 		return pwErr
 	}
 
-	yamlSeed, err := yaml.Marshal(result.Spec)
+	yamlSeed, err := yaml.Marshal(seedCopy.Spec)
 	if err != nil {
 		glog.Errorf("ERROR: parsing  yaml file: %s .", err.Error())
 		c.updateFailedStatus(seed, inputHash, err)
@@ -479,11 +477,34 @@ func (c *Controller) callSidecar(addr string, yamlData []byte) error {
 	return fmt.Errorf("sidecar not reachable after %d attempts: %w", maxAttempts, lastErr)
 }
 
-func (c *Controller) resolveUserPasswords(result *seederv1.OpenstackSeed, seed *seederv1.OpenstackSeed) error {
+// checkDependenciesReady returns an error if any direct dependency of seed
+// does not have a Ready=True condition. This ensures seeds are applied in
+// dependency order without merging their specs together.
+func (c *Controller) checkDependenciesReady(seed *seederv1.OpenstackSeed) error {
+	for _, depKey := range seed.Spec.Dependencies {
+		namespace, name, err := cache.SplitMetaNamespaceKey(depKey)
+		if err != nil {
+			return err
+		}
+		if namespace == "" {
+			namespace = seed.ObjectMeta.Namespace
+		}
+		dep, err := c.openstackseedsLister.OpenstackSeeds(namespace).Get(name)
+		if err != nil {
+			return fmt.Errorf("dependency '%s/%s' not found: %w", namespace, name, err)
+		}
+		if !apimeta.IsStatusConditionTrue(dep.Status.Conditions, "Ready") {
+			return fmt.Errorf("dependency '%s/%s' is not ready", namespace, name)
+		}
+	}
+	return nil
+}
+
+func (c *Controller) resolveUserPasswords(seed *seederv1.OpenstackSeed) error {
 	defaultNamespace := seed.ObjectMeta.Namespace
-	for di := range result.Spec.Domains {
-		for ui := range result.Spec.Domains[di].Users {
-			user := &result.Spec.Domains[di].Users[ui]
+	for di := range seed.Spec.Domains {
+		for ui := range seed.Spec.Domains[di].Users {
+			user := &seed.Spec.Domains[di].Users[ui]
 			if user.PasswordFrom == nil || (user.Deleted != nil && *user.Deleted) {
 				continue
 			}
@@ -576,51 +597,4 @@ func (c *Controller) enqueueOpenstackSeed(obj interface{}) {
 	c.workqueue.AddRateLimited(key)
 }
 
-func (c *Controller) resolveSeedDependencies(result *seederv1.OpenstackSeed, seed *seederv1.OpenstackSeed) (err error) {
-	if result.Status.VisitedDependencies == nil {
-		result.Status.VisitedDependencies = make(map[string]bool)
-	}
 
-	var name = seed.ObjectMeta.Namespace + "/" + seed.ObjectMeta.Name
-
-	if result.Status.VisitedDependencies[name] {
-		// visited already, skip now
-		return nil
-	}
-
-	if len(seed.Spec.Dependencies) > 0 {
-		for _, v := range seed.Spec.Dependencies {
-			var spec *seederv1.OpenstackSeed
-
-			// Convert the namespace/name string into a distinct namespace and name
-			namespace, name, err := cache.SplitMetaNamespaceKey(v)
-			if namespace == "" {
-				namespace = seed.ObjectMeta.Namespace
-			}
-			if slices.Contains(c.Options.IgnoreNamespaces, namespace) {
-				return fmt.Errorf("refusing to resolve dependency '%s/%s' because its namespace is out of scope for this seeder", namespace, name)
-			}
-			if len(c.Options.OnlyNamespaces) > 0 {
-				if !slices.Contains(c.Options.OnlyNamespaces, namespace) {
-					return fmt.Errorf("refusing to resolve dependency '%s/%s' because its namespace is not in scope for this seeder", namespace, name)
-				}
-			}
-
-			spec, err = c.openstackseedsLister.OpenstackSeeds(namespace).Get(name)
-			if err != nil {
-				msg := fmt.Errorf("dependency '%s/%s' of '%s/%s' not found", namespace, name, seed.ObjectMeta.Namespace, seed.ObjectMeta.Name)
-				sentry.CaptureException(msg)
-				glog.Errorf("ERROR: %s", msg.Error())
-				return err
-			}
-			glog.Infof("Processing dependency '%s' of '%s'.", v, name)
-			err = c.resolveSeedDependencies(result, spec)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	result.Status.VisitedDependencies[name] = true
-	err = result.Spec.MergeSpec(seed.Spec)
-	return err
-}
