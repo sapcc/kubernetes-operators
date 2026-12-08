@@ -2636,6 +2636,13 @@ def seed_quota_class_sets(quota_class_set, sess):
             raise
 
 
+def _seed(resource_type, name, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except Exception as e:
+        raise Exception("failed to seed %s '%s': %s" % (resource_type, name, e)) from e
+
+
 def seed_config(config, args, sess):
     global group_members, role_assignments
 
@@ -2653,21 +2660,21 @@ def seed_config(config, args, sess):
     if 'roles' in config:
         for role in config['roles']:
             if role:
-                seed_role(role, keystone)
+                _seed('role', role.get('name', '?'), seed_role, role, keystone)
 
     if 'regions' in config:
         # seed parent regions
         for region in config['regions']:
             if 'parent_region' not in region:
-                seed_region(region, keystone)
+                _seed('region', region.get('id', '?'), seed_region, region, keystone)
         # seed child regions
         for region in config['regions']:
             if 'parent_region' in region:
-                seed_region(region, keystone)
+                _seed('region', region.get('id', '?'), seed_region, region, keystone)
 
     if 'services' in config:
         for service in config['services']:
-            seed_service(service, keystone)
+            _seed('service', service.get('name', '?'), seed_service, service, keystone)
 
     if 'flavors' in config:
         seedable_flavors, flavor_resource_classes, flavor_missing_traits = \
@@ -2683,42 +2690,43 @@ def seed_config(config, args, sess):
 
     for trait in traits:
         logging.info("seeding trait {}".format(trait))
-        seed_trait(trait, args, sess)
+        _seed('trait', trait, seed_trait, trait, args, sess)
 
     for flavor in flavors:
-        seed_flavor(flavor, args, sess)
+        _seed('flavor', flavor.get('name', '?'), seed_flavor, flavor, args, sess)
 
     if 'resource_classes' in config:
         resource_classes.update(config['resource_classes'])
 
     for resource_class in resource_classes:
-        seed_resource_class(resource_class, args, sess)
+        _seed('resource_class', resource_class, seed_resource_class, resource_class, args, sess)
 
     if 'domains' in config:
         for domain in config['domains']:
-            seed_domain(domain, args, sess)
+            _seed('domain', domain.get('name', '?'), seed_domain, domain, args, sess)
 
     if 'rbac_policies' in config:
         for rbac in config['rbac_policies']:
-            seed_rbac_policy(rbac, args, sess, keystone)
+            _seed('rbac_policy', rbac.get('object_name', '?'), seed_rbac_policy, rbac, args, sess, keystone)
 
     # seed custom quota (nova only for now)
     if 'quota_class_sets' in config:
-        seed_quota_class_sets(config['quota_class_sets'], sess)
+        _seed('quota_class_sets', 'default', seed_quota_class_sets, config['quota_class_sets'], sess)
 
     if 'share_types' in config:
         for share_type in config['share_types']:
-            seed_share_type(share_type, args, sess, config)
+            _seed('share_type', share_type.get('name', '?'), seed_share_type, share_type, args, sess, config)
 
     if 'role_inferences' in config:
         for role_inference in config['role_inferences']:
             if role_inference:
-                seed_role_inference(role_inference, keystone)
+                _seed('role_inference', '%s->%s' % (role_inference.get('prior_role', '?'), role_inference.get('implied_role', '?')),
+                      seed_role_inference, role_inference, keystone)
 
     if 'volume_types' in config:
         for volume_type in config['volume_types']:
             if volume_type:
-                seed_volume_type(volume_type, args, sess)
+                _seed('volume_type', volume_type.get('name', '?'), seed_volume_type, volume_type, args, sess)
 
     if group_members:
         resolve_group_members(keystone)
