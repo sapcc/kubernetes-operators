@@ -2750,7 +2750,7 @@ def seed(args):
         return 1
 
     try:
-        logging.info("seeding openstack with '%s'" % redact(config))
+        logging.debug("seeding openstack with '%s'" % redact(config))
 
         if not args.dry_run:
             plugin = cli.load_from_argparse_arguments(args)
@@ -2907,7 +2907,7 @@ class SeedHandler(BaseHTTPRequestHandler):
                 try:
                     sess, args = _get_or_create_session()
                     if not args.dry_run:
-                        logging.info("seeding openstack with '%s'" % redact(config))
+                        logging.debug("seeding openstack with '%s'" % redact(config))
                         seed_config(config, args, sess)
                     self.send_response(200)
                     self.end_headers()
