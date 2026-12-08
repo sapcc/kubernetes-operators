@@ -1,9 +1,9 @@
-from setuptools import setup
+from setuptools import setup, find_packages
 
 setup(
     name='openstack_seeder',
     version='2.0.1',
-    packages='.',
+    packages=find_packages(),
     install_requires=[
         'python-keystoneclient>=3.20.0',
         'python-novaclient>=14.2.0',

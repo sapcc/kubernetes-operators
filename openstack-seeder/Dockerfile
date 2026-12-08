@@ -15,7 +15,7 @@ RUN echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf && \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.cache
 
 WORKDIR /openstack-seeder
-COPY python/* /openstack-seeder/
+COPY python/ /openstack-seeder/
 ARG CUSTOM_PYPI_URL
 RUN apt-get update && \
     apt-get dist-upgrade -y && \
