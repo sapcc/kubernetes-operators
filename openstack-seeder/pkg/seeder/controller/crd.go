@@ -55,6 +55,28 @@ func CreateCustomResourceDefinition(clientset apiextensionsclient.Interface) (*a
 		Subresources: &apiextensionsv1.CustomResourceSubresources{
 			Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
 		},
+		AdditionalPrinterColumns: []apiextensionsv1.CustomResourceColumnDefinition{
+			{
+				Name:     "Ready",
+				Type:     "string",
+				JSONPath: `.status.conditions[?(@.type=="Ready")].status`,
+			},
+			{
+				Name:     "Status",
+				Type:     "string",
+				JSONPath: `.status.conditions[?(@.type=="Ready")].reason`,
+			},
+			{
+				Name:     "Last Seeded",
+				Type:     "string",
+				JSONPath: ".status.processed",
+			},
+			{
+				Name:     "Age",
+				Type:     "date",
+				JSONPath: ".metadata.creationTimestamp",
+			},
+		},
 	}
 
 	crd := &apiextensionsv1.CustomResourceDefinition{

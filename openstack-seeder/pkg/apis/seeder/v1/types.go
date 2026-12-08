@@ -43,9 +43,10 @@ type OpenstackSeedList struct {
 
 // +k8s:openapi-gen=true
 type OpenstackSeedStatus struct {
-	Processed           string          `json:"processed"`
-	VisitedDependencies map[string]bool `json:"merged"`
-	SpecHash            string          `json:"specHash,omitempty"`
+	Processed           string             `json:"processed"`
+	VisitedDependencies map[string]bool    `json:"merged"`
+	SpecHash            string             `json:"specHash,omitempty"`
+	Conditions          []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +k8s:openapi-gen=true

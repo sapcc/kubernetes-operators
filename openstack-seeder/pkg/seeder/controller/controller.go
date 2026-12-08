@@ -45,6 +45,7 @@ import (
 
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	corev1informers "k8s.io/client-go/informers/core/v1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 
@@ -336,7 +337,9 @@ func (c *Controller) seedHandler(key string) error {
 	// skip the expensive dependency merge and YAML serialization entirely.
 	inputHash, err := c.computeInputHash(seed)
 	if err != nil {
-		return fmt.Errorf("failed to compute input hash for '%s/%s': %w", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err)
+		hashErr := fmt.Errorf("failed to compute input hash for '%s/%s': %w", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err)
+		c.updateFailedStatus(seed, "", hashErr)
+		return hashErr
 	}
 	if seed.Status.SpecHash == inputHash {
 		glog.V(2).Infof("Seed %s/%s inputs unchanged (hash %s), skipping", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, inputHash)
@@ -350,16 +353,20 @@ func (c *Controller) seedHandler(key string) error {
 		msg := fmt.Errorf("failed to process openstackseed '%s/%s': %s", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err.Error())
 		sentry.CaptureException(msg)
 		glog.Errorf("ERROR: %s", msg.Error())
-		return err
+		c.updateFailedStatus(seed, inputHash, msg)
+		return msg
 	}
 
 	if err = c.resolveUserPasswords(result, seed); err != nil {
-		return fmt.Errorf("failed to resolve passwords for '%s/%s': %w", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err)
+		pwErr := fmt.Errorf("failed to resolve passwords for '%s/%s': %w", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err)
+		c.updateFailedStatus(seed, inputHash, pwErr)
+		return pwErr
 	}
 
 	yamlSeed, err := yaml.Marshal(result.Spec)
 	if err != nil {
 		glog.Errorf("ERROR: parsing  yaml file: %s .", err.Error())
+		c.updateFailedStatus(seed, inputHash, err)
 		return err
 	}
 
@@ -374,6 +381,7 @@ func (c *Controller) seedHandler(key string) error {
 		msg := fmt.Errorf("failed to seed '%s/%s' - version %s: %w", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, seed.ObjectMeta.ResourceVersion, err)
 		sentry.CaptureException(msg)
 		glog.Errorf("ERROR: %s", msg.Error())
+		c.updateFailedStatus(seed, inputHash, msg)
 		return msg
 	}
 
@@ -382,7 +390,7 @@ func (c *Controller) seedHandler(key string) error {
 	// Update the status of the OpenstackSeed resource to reflect the current state of the seed instance.
 	// A failure here is non-fatal: the seed was applied successfully. The next reconcile will re-seed
 	// (hash won't match) and retry the status write.
-	if err = c.updateOpenstackSeedStatus(seed, time.Now(), inputHash); err != nil {
+	if err = c.updateOpenstackSeedStatus(seed, time.Now(), inputHash, v1.ConditionTrue, "Synced", ""); err != nil {
 		glog.Warningf("WARNING: could not update status for %s/%s: %v", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, err)
 	}
 
@@ -498,16 +506,32 @@ func (c *Controller) resolveUserPasswords(result *seederv1.OpenstackSeed, seed *
 	return nil
 }
 
-func (c *Controller) updateOpenstackSeedStatus(seed *seederv1.OpenstackSeed, lastSeeded time.Time, specHash string) error {
+func (c *Controller) updateOpenstackSeedStatus(seed *seederv1.OpenstackSeed, lastSeeded time.Time, specHash string, condStatus v1.ConditionStatus, reason, message string) error {
 	// NEVER modify objects from the store. It's a read-only, local cache.
 	// You can use DeepCopy() to make a deep copy of original object and modify this copy
 	// Or create a copy manually for better performance
 	seedCopy := seed.DeepCopy()
 	seedCopy.Status.Processed = lastSeeded.Format(time.RFC3339)
-	seedCopy.Status.SpecHash = specHash
+	// Only persist the hash on success so a failed reconcile retries next time.
+	if condStatus == v1.ConditionTrue {
+		seedCopy.Status.SpecHash = specHash
+	}
+	apimeta.SetStatusCondition(&seedCopy.Status.Conditions, v1.Condition{
+		Type:               "Ready",
+		Status:             condStatus,
+		Reason:             reason,
+		Message:            message,
+		LastTransitionTime: v1.Now(),
+	})
 	// UpdateStatus only updates the Status block; it won't allow changes to Spec.
 	_, err := c.seederclientset.OpenstackV1().OpenstackSeeds(seed.Namespace).UpdateStatus(context.TODO(), seedCopy, v1.UpdateOptions{})
 	return err
+}
+
+func (c *Controller) updateFailedStatus(seed *seederv1.OpenstackSeed, inputHash string, err error) {
+	if uerr := c.updateOpenstackSeedStatus(seed, time.Now(), inputHash, v1.ConditionFalse, "Failed", err.Error()); uerr != nil {
+		glog.Warningf("WARNING: could not update failed status for %s/%s: %v", seed.ObjectMeta.Namespace, seed.ObjectMeta.Name, uerr)
+	}
 }
 
 // handleSecretChange is called when a Secret is updated or deleted. It looks up
