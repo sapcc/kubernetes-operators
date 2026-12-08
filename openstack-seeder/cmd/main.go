@@ -72,7 +72,8 @@ func main() {
 	seederInformerFactory := informers.NewSharedInformerFactory(seederClient, options.ResyncPeriod)
 
 	controller := seedercontroller.NewController(options, kubeClient, apiextensionsClient, seederClient,
-		seederInformerFactory.Openstack().V1().OpenstackSeeds())
+		seederInformerFactory.Openstack().V1().OpenstackSeeds(),
+		kubeInformerFactory.Core().V1().Secrets())
 
 	go kubeInformerFactory.Start(stopCh)
 	go seederInformerFactory.Start(stopCh)
