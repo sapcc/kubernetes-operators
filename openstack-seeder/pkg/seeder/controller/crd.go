@@ -72,9 +72,10 @@ func CreateCustomResourceDefinition(clientset apiextensionsclient.Interface) (*a
 				JSONPath: ".status.processed",
 			},
 			{
-				Name:     "Dependencies",
+				Name:     "Message",
 				Type:     "string",
-				JSONPath: ".spec.requires",
+				JSONPath: `.status.conditions[?(@.type=="Ready")].message`,
+				Priority: 1,
 			},
 			{
 				Name:     "Age",
