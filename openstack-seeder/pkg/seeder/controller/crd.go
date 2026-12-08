@@ -72,6 +72,11 @@ func CreateCustomResourceDefinition(clientset apiextensionsclient.Interface) (*a
 				JSONPath: ".status.processed",
 			},
 			{
+				Name:     "Dependencies",
+				Type:     "string",
+				JSONPath: ".spec.requires",
+			},
+			{
 				Name:     "Age",
 				Type:     "date",
 				JSONPath: ".metadata.creationTimestamp",
